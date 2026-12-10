@@ -2,6 +2,9 @@
   "name": "wifi-yahan-nahi-aata",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": "22.x"
+  },
   "workspaces": ["apps/web", "apps/api"],
   "scripts": {
     "dev": "concurrently -k -n API,WEB -c cyan,magenta \"npm:dev:api\" \"npm:dev:web\"",

@@ -1,0 +1,9 @@
+infra/
+ops/
+power-automate/
+docs/
+docker-compose.yml
+apps/api/Dockerfile
+apps/api/test/
+*.md
+!apps/web/public/assets/models/polyhaven/ATTRIBUTION.md
