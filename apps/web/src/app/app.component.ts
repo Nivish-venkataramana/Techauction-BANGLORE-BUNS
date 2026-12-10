@@ -1,4 +1,4 @@
-import { AfterViewInit, Component, ElementRef, OnDestroy, ViewChild } from '@angular/core';
+import { AfterViewInit, ChangeDetectorRef, Component, ElementRef, OnDestroy, ViewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import * as THREE from 'three';
@@ -6,6 +6,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { ActivitySpot, LAYOUTS, Layout, Room } from './home-layouts';
 import { HttpClient } from '@angular/common/http';
+import { timeout } from 'rxjs';
 
 const FURNITURE_FILES: Record<string, string> = {
   sofa: 'Sofa_01/1k/Sofa_01_1k.gltf', armchair: 'ArmChair_01/1k/ArmChair_01_1k.gltf', coffeeTable: 'CoffeeTable_01/1k/CoffeeTable_01_1k.gltf',
@@ -30,11 +31,11 @@ export class AppComponent implements AfterViewInit, OnDestroy {
   private furnitureRequests = new Map<string, Promise<THREE.Group | null>>();
   private raycaster = new THREE.Raycaster(); private pointer = new THREE.Vector2(); private floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private draggingRouter = false; private resizeObserver?: ResizeObserver; private animationId = 0;
-  private simTimer?: ReturnType<typeof setTimeout>; private lastAlertKey = '';
+  private simTimer?: ReturnType<typeof setTimeout>; private toastTimer?: ReturnType<typeof setTimeout>; private lastAlertKey = '';
   private api = '/api';
-  constructor(private http: HttpClient) {}
-  ngAfterViewInit(): void { this.initScene(); this.buildHouse(); this.calculateScores(); this.checkApi(); }
-  ngOnDestroy(): void { cancelAnimationFrame(this.animationId); this.resizeObserver?.disconnect(); this.renderer?.dispose(); }
+  constructor(private http: HttpClient, private cdr: ChangeDetectorRef) {}
+  ngAfterViewInit(): void { this.initScene(); this.buildHouse(); this.calculateScores(); this.checkApi(); this.cdr.detectChanges(); }
+  ngOnDestroy(): void { cancelAnimationFrame(this.animationId); if (this.simTimer) clearTimeout(this.simTimer); if (this.toastTimer) clearTimeout(this.toastTimer); this.resizeObserver?.disconnect(); this.renderer?.dispose(); }
   selectLayout(id: string): void {
     this.layout = this.layouts.find(item => item.id === id) ?? this.layouts[1]; this.currentFloor = 0;
     this.router = this.layout.id === '1bhk' ? { x: 4.1, z: 3.4, floor: 0 } : this.layout.id === 'duplex' ? { x: 4.5, z: 2, floor: 0 } : { x: 4.2, z: 3.4, floor: 0 };
@@ -48,34 +49,100 @@ export class AppComponent implements AfterViewInit, OnDestroy {
   setFloor(floor: number): void { this.currentFloor = floor; this.camera.position.set(11, 13, 15); this.controls.target.set(4.6, floor * 3.5, 4); this.controls.update(); }
   toggleAddSpot(): void { this.addSpotMode = !this.addSpotMode; this.setToast(this.addSpotMode ? 'Click the floor to mark a spot' : 'Spot marking off'); }
   removeSpot(id: number): void { this.activities = this.activities.filter(item => item.id !== id); this.buildMarkers(); this.calculateScores(); }
-  moveRouter(x: number, z: number, floor = this.currentFloor): void { this.router = { x, z, floor }; this.bestResult = false; this.updateRouterPosition(); this.updateSignal(); this.calculateScores(); }
-  async findBestSpot(): Promise<void> {
-    this.isFinding = true; this.bestResult = false;
+  moveRouter(x: number, z: number, floor = this.currentFloor, isBest = false): void {
+    this.router = { x: Math.round(x * 100) / 100, z: Math.round(z * 100) / 100, floor };
+    this.bestResult = isBest;
+    this.updateRouterPosition();
+    this.updateSignal();
+    this.calculateScores();
+    this.cdr.detectChanges();
+  }
+  findBestSpot(): void {
+    if (this.isFinding) return;
+    this.isFinding = true;
+    this.bestResult = false;
+    this.cdr.detectChanges();
     const payload = { layoutId: this.layout.id, rooms: this.layout.rooms, router: this.router, activities: this.activities, band: this.band };
-    this.http.post<any>(`${this.api}/recommend`, payload).subscribe({ next: result => { this.applyRecommendation(result); }, error: () => { this.localRecommendation(); } });
+    this.http.post<any>(`${this.api}/recommend`, payload).pipe(timeout(5000)).subscribe({
+      next: result => {
+        if (result && Number.isFinite(Number(result.x)) && Number.isFinite(Number(result.z))) {
+          this.applyRecommendation(result);
+        } else {
+          this.localRecommendation();
+        }
+      },
+      error: () => {
+        this.localRecommendation();
+      }
+    });
   }
   private applyRecommendation(result: any): void {
-    const floor = result.floor ?? this.router.floor; this.currentFloor = floor; this.moveRouter(result.x, result.z, floor); if (this.layout.floors > 1) this.setFloor(floor); this.bestResult = true; this.isFinding = false; this.setToast('Best spot found · ' + (result.improvement ?? 'coverage improved'));
-    this.http.post(`${this.api}/projects`, { layoutId: this.layout.id, router: this.router, activities: this.activities, band: this.band, recommendation: result }).subscribe();
+    const x = Number(result.x);
+    const z = Number(result.z);
+    const floor = Number.isFinite(Number(result.floor)) ? Number(result.floor) : this.router.floor;
+    this.currentFloor = floor;
+    this.isFinding = false;
+    this.moveRouter(x, z, floor, true);
+    if (this.layout.floors > 1) this.setFloor(floor);
+    const roomName = this.roomAt(x, z, floor);
+    const detail = result.improvement ? ` · ${result.improvement}` : '';
+    this.setToast(`Sweet spot in ${roomName}${detail}`);
+    this.cdr.detectChanges();
+    this.http.post(`${this.api}/projects`, { layoutId: this.layout.id, router: this.router, activities: this.activities, band: this.band, recommendation: result }).subscribe({ error: () => {} });
   }
   private localRecommendation(): void {
-    let best = { ...this.router }, score = -Infinity;
-    for (const floor of Array.from({ length: this.layout.floors }, (_, i) => i)) for (let x = 1; x <= 8; x += 0.5) for (let z = 1; z <= 7; z += 0.5) {
-      if (!this.layout.rooms.some(r => r.floor === floor && x >= r.x && x <= r.x + r.w && z >= r.z && z <= r.z + r.d)) continue;
-      const test = { x, z, floor }; const value = this.scorePlacement(test);
-      if (value > score) { score = value; best = test; }
+    const beforeCoverage = this.coverage;
+    const beforeAvg = this.avgSignal;
+    let best = { ...this.router }, bestScore = -Infinity;
+    const rooms = this.layout.rooms;
+    const floors = [...new Set(rooms.map(r => r.floor))];
+    const avgCx = rooms.reduce((s, r) => s + r.x + r.w / 2, 0) / Math.max(1, rooms.length);
+    const avgCz = rooms.reduce((s, r) => s + r.z + r.d / 2, 0) / Math.max(1, rooms.length);
+    for (const floor of floors) {
+      const floorRooms = rooms.filter(r => r.floor === floor);
+      const maxX = Math.max(...floorRooms.map(r => r.x + r.w), 9);
+      const maxZ = Math.max(...floorRooms.map(r => r.z + r.d), 9);
+      for (let x = 0.5; x < maxX; x += 0.35) {
+        for (let z = 0.5; z < maxZ; z += 0.35) {
+          if (!floorRooms.some(r => x >= r.x && x <= r.x + r.w && z >= r.z && z <= r.z + r.d)) continue;
+          const candidate = { x, z, floor };
+          const roomStrengths = rooms.map(r => this.calcSignalFrom(r.x + r.w / 2, r.z + r.d / 2, r.floor, candidate));
+          const spotStrengths = this.activities.map(s => this.calcSignalFrom(s.x, s.z, s.floor, candidate));
+          const utility = (spotStrengths.reduce((a, b) => a + b, 0) / Math.max(1, spotStrengths.length)) * 1.75
+            + roomStrengths.reduce((total, dbm) => total + (dbm >= -67 ? 7 : 0) + dbm * 0.11, 0) / Math.max(1, roomStrengths.length);
+          const centerBias = Math.hypot(x - avgCx, z - avgCz);
+          const score = utility - centerBias * 0.05;
+          if (score > bestScore) { bestScore = score; best = candidate; }
+        }
+      }
     }
-    this.currentFloor = best.floor; this.moveRouter(best.x, best.z, best.floor); if (this.layout.floors > 1) this.setFloor(best.floor); this.bestResult = true; this.isFinding = false; this.setToast('Best spot found · estimated coverage improved');
+    this.currentFloor = best.floor;
+    this.isFinding = false;
+    this.moveRouter(best.x, best.z, best.floor, true);
+    if (this.layout.floors > 1) this.setFloor(best.floor);
+    const roomName = this.roomAt(best.x, best.z, best.floor);
+    const covDelta = this.coverage - beforeCoverage;
+    const dbmDelta = this.avgSignal - beforeAvg;
+    const summary = covDelta > 0
+      ? `+${covDelta}% estimated coverage`
+      : dbmDelta > 0
+        ? `+${dbmDelta} dBm stronger at your spots`
+        : `${this.coverage}% home coverage`;
+    this.setToast(`Sweet spot in ${roomName} · ${summary}`);
+    this.cdr.detectChanges();
   }
-  private scorePlacement(router: { x: number; z: number; floor: number }): number {
-    return this.activities.reduce((total, spot) => { const d = Math.hypot(router.x - spot.x, router.z - spot.z, (router.floor - spot.floor) * 2.5); return total + Math.max(-88, -37 - d * (this.band === '2.4 GHz' ? 3.5 : 5.2)) * (spot.name === 'Video calls' || spot.name === 'Study desk' ? 1.5 : 1); }, 0);
+  private roomAt(x: number, z: number, floor: number): string {
+    return this.layout.rooms.find(r => r.floor === floor && x >= r.x && x <= r.x + r.w && z >= r.z && z <= r.z + r.d)?.name ?? 'your home';
   }
   calcSignal(x: number, z: number, floor: number): number {
+    return this.calcSignalFrom(x, z, floor, this.router);
+  }
+  private calcSignalFrom(x: number, z: number, floor: number, router: { x: number; z: number; floor: number }): number {
     const freqLoss = this.band === '2.4 GHz' ? 0 : this.band === '6 GHz' ? 8 : 4;
-    const d = Math.max(0.8, Math.hypot(x - this.router.x, z - this.router.z, (floor - this.router.floor) * 3.5));
+    const d = Math.max(0.8, Math.hypot(x - router.x, z - router.z, (floor - router.floor) * 3.5));
     let value = -37 - 20 * Math.log10(d) - freqLoss;
-    for (const room of this.layout.rooms) if (room.floor === floor && this.isBetweenWalls(this.router, { x, z, floor }, room)) value -= room.kind === 'bath' ? 8 : room.kind === 'bed' ? 3 : 2;
-    if (floor !== this.router.floor) value -= 13;
+    for (const room of this.layout.rooms) if (room.floor === floor && this.isBetweenWalls(router, { x, z, floor }, room)) value -= room.kind === 'bath' ? 8 : room.kind === 'bed' ? 3 : 2;
+    if (floor !== router.floor) value -= 13;
     return Math.max(-90, Math.min(-30, value));
   }
   private isBetweenWalls(a: {x:number;z:number;floor:number}, b: {x:number;z:number;floor:number}, room: Room): boolean {
@@ -96,16 +163,22 @@ export class AppComponent implements AfterViewInit, OnDestroy {
     if (this.simTimer) clearTimeout(this.simTimer);
     this.simTimer = setTimeout(() => {
       const model = { layoutId: this.layout.id, rooms: this.layout.rooms, router: this.router, activities: this.activities, band: this.band };
-      this.http.post<any>(`${this.api}/simulate`, model).subscribe({ next: result => {
-        if (Array.isArray(result.rooms)) this.roomScores = this.roomScores.map(local => { const server = result.rooms.find((r: any) => r.id === local.room.id); return server ? { ...local, dbm: server.dbm, label: server.verdict, color: this.signalColor(server.dbm) } : local; });
-        if (Number.isFinite(result.coverage)) this.coverage = result.coverage; if (Number.isFinite(result.averageDbm)) this.avgSignal = result.averageDbm; this.weakCount = this.roomScores.filter(item => item.dbm < -67).length; this.apiState = 'Live';
-        const alertKey = this.layout.id; if ((result.coverage < 60 || this.weakCount > 0) && alertKey !== this.lastAlertKey) { this.lastAlertKey = alertKey; this.http.post(`${this.api}/alerts/coverage`, { layoutId: this.layout.id, coverage: result.coverage, rooms: result.rooms }).subscribe(); }
-      }, error: () => this.apiState = 'Local mode' });
+      this.http.post<any>(`${this.api}/simulate`, model).pipe(timeout(5000)).subscribe({ next: result => {
+        if (Array.isArray(result?.rooms)) this.roomScores = this.roomScores.map(local => { const server = result.rooms.find((r: any) => r.id === local.room.id); return server ? { ...local, dbm: server.dbm, label: server.verdict, color: this.signalColor(server.dbm) } : local; });
+        if (Number.isFinite(result?.coverage)) this.coverage = result.coverage; if (Number.isFinite(result?.averageDbm)) this.avgSignal = result.averageDbm; this.weakCount = this.roomScores.filter(item => item.dbm < -67).length; this.apiState = 'Live';
+        this.cdr.detectChanges();
+        const alertKey = this.layout.id; if ((result.coverage < 60 || this.weakCount > 0) && alertKey !== this.lastAlertKey) { this.lastAlertKey = alertKey; this.http.post(`${this.api}/alerts/coverage`, { layoutId: this.layout.id, coverage: result.coverage, rooms: result.rooms }).subscribe({ error: () => {} }); }
+      }, error: () => { this.apiState = 'Local mode'; this.cdr.detectChanges(); } });
     }, 300);
   }
   private signalColor(dbm: number): string { return dbm >= -52 ? '#39c98a' : dbm >= -64 ? '#aad75c' : dbm >= -73 ? '#f5b74d' : '#f17769'; }
-  private checkApi(): void { this.http.get(`${this.api}/health`).subscribe({ next: () => this.apiState = 'Live', error: () => this.apiState = 'Local mode' }); }
-  setToast(message: string): void { this.toast = message; setTimeout(() => this.toast = '', 2800); }
+  private checkApi(): void { this.http.get(`${this.api}/health`).pipe(timeout(5000)).subscribe({ next: () => { this.apiState = 'Live'; this.cdr.detectChanges(); }, error: () => { this.apiState = 'Local mode'; this.cdr.detectChanges(); } }); }
+  setToast(message: string): void {
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    this.toast = message;
+    this.cdr.detectChanges();
+    this.toastTimer = setTimeout(() => { this.toast = ''; this.cdr.detectChanges(); }, 3400);
+  }
 
   private initScene(): void {
     const el = this.viewport.nativeElement; this.scene = new THREE.Scene(); this.scene.background = new THREE.Color('#e9e5dc');
@@ -246,9 +319,19 @@ export class AppComponent implements AfterViewInit, OnDestroy {
     for (let i=0;i<3;i++){const antenna=new THREE.Mesh(new THREE.CylinderGeometry(.018,.024,.48,8),new THREE.MeshStandardMaterial({color:'#263b32'}));antenna.position.set(-.22+i*.22,.55,-.06);antenna.rotation.z=-.12;this.routerObject.add(antenna);}
     const glow=new THREE.Mesh(new THREE.SphereGeometry(.07,16,12),new THREE.MeshBasicMaterial({color:'#44d59a'}));glow.position.set(.2,.36,.18);this.routerObject.add(glow);
     const ring=new THREE.Mesh(new THREE.TorusGeometry(.54,.025,8,48),new THREE.MeshBasicMaterial({color:'#50d8a2'}));ring.rotation.x=Math.PI/2;ring.position.y=.2;this.routerObject.add(ring);
+    const badge=this.makeLabel('✦  SWEET SPOT'); badge.position.set(0, 1.32, 0); badge.scale.set(1.9, .46, 1); badge.visible=false; badge.userData['isSweetSpotBadge']=true; this.routerObject.add(badge);
     this.routerObject.userData['isRouter']=true;this.house.add(this.routerObject);
   }
-  private updateRouterPosition(): void { if(this.routerObject){this.routerObject.position.set(this.router.x,this.router.floor*3.5,this.router.z);this.routerObject.position.y += .08;this.routerObject.traverse(o=>{if(o instanceof THREE.Mesh && o.material instanceof THREE.MeshBasicMaterial && o.geometry instanceof THREE.TorusGeometry)o.material.color.set(this.bestResult?'#52cd98':'#77baed');});} }
+  private updateRouterPosition(): void {
+    if(this.routerObject){
+      this.routerObject.position.set(this.router.x,this.router.floor*3.5,this.router.z);
+      this.routerObject.position.y += .08;
+      this.routerObject.traverse(o=>{
+        if(o instanceof THREE.Mesh && o.material instanceof THREE.MeshBasicMaterial && o.geometry instanceof THREE.TorusGeometry) o.material.color.set(this.bestResult?'#39c98a':'#77baed');
+        if(o.userData['isSweetSpotBadge']) o.visible = this.bestResult;
+      });
+    }
+  }
   private buildMarkers(): void {
     if(!this.markers)return; this.clearGroup(this.markers);
     for(const spot of this.activities){const val=this.calcSignal(spot.x,spot.z,spot.floor);const color=this.signalColor(val);const base=new THREE.Mesh(new THREE.CylinderGeometry(.32,.32,.035,28),new THREE.MeshBasicMaterial({color,transparent:true,opacity:.82}));base.position.set(spot.x,spot.floor*3.5+.2,spot.z);this.markers.add(base);const ring=new THREE.Mesh(new THREE.TorusGeometry(.37,.025,6,32),new THREE.MeshBasicMaterial({color:'#ffffff'}));ring.rotation.x=Math.PI/2;ring.position.copy(base.position);ring.position.y+=.035;this.markers.add(ring);const sprite=this.makeLabel(`${spot.icon}  ${spot.name}`);sprite.position.set(spot.x,spot.floor*3.5+1.1,spot.z);sprite.scale.set(1.75,.44,1);this.markers.add(sprite);}

@@ -31,13 +31,18 @@ export class WifiService {
       const score = utility - centerBias * .05;
       if (score > bestScore) { bestScore = score; best = candidate; }
     }
-    const before = this.evaluate(model.router, model); const after = this.evaluate(best, model);
-    const result = { ...best, improvement: `${Math.max(0, after - before)}% better estimated coverage`, score: Math.round(bestScore * 100) / 100, beforeCoverage: before, afterCoverage: after, cached: false };
+    const roundedBest: Spot = { ...best, x: Math.round(best.x * 100) / 100, z: Math.round(best.z * 100) / 100 };
+    const before = this.evaluate(model.router, model); const after = this.evaluate(roundedBest, model);
+    const beforeAvg = this.averageSpotDbm(model.router, model); const afterAvg = this.averageSpotDbm(roundedBest, model);
+    const covGain = after - before; const dbmGain = afterAvg - beforeAvg;
+    const improvement = covGain > 0 ? `+${covGain}% estimated coverage` : dbmGain > 0 ? `+${dbmGain} dBm stronger at your spots` : `${after}% estimated coverage`;
+    const result = { ...roundedBest, improvement, score: Math.round(bestScore * 100) / 100, beforeCoverage: before, afterCoverage: after, beforeAverageDbm: beforeAvg, afterAverageDbm: afterAvg, cached: false };
     this.metrics.recommendations.inc(); end(); await this.cache.set(cacheKey, result); return result;
   }
   async saveProject(project: any) { const id = randomUUID(); const record = { id, createdAt: new Date().toISOString(), ...project }; await this.cache.set(`project:${id}`, record); return record; }
   async getProject(id: string) { return this.cache.get(`project:${id}`); }
   private evaluate(router: Spot, model: Model): number { const rooms = model.rooms ?? []; return rooms.length ? Math.round(rooms.filter(r => this.signal(r.x+r.w/2,r.z+r.d/2,r.floor,{...model,router}) >= -67).length / rooms.length * 100) : 0; }
+  private averageSpotDbm(router: Spot, model: Model): number { const spots = model.activities ?? []; return spots.length ? Math.round(spots.reduce((sum, spot) => sum + this.signal(spot.x, spot.z, spot.floor, { ...model, router }), 0) / spots.length) : -80; }
   private signal(x: number, z: number, floor: number, model: Model): number {
     const r = model.router ?? { x: 4, z: 4, floor: 0 }; const frequency = model.band === '2.4 GHz' ? 0 : model.band === '6 GHz' ? 8 : 4;
     const distance = Math.max(.8, Math.hypot(x-r.x,z-r.z,(floor-r.floor)*3.5)); let signal = -37 - 20*Math.log10(distance) - frequency;

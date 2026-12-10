@@ -22,8 +22,8 @@
   ],
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "/api"
+      "source": "/api/:path*",
+      "destination": "/api/index.js?__path=:path*"
     },
     {
       "source": "/((?!api/|assets/|.*\\..*).*)",

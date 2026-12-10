@@ -26,10 +26,24 @@ async function getServer() {
   return serverPromise;
 }
 
-module.exports = async function handler(req, res) {
-  if (req.url && !req.url.startsWith('/api')) {
-    req.url = `/api${req.url.startsWith('/') ? '' : '/'}${req.url}`;
+function normalizeApiUrl(req) {
+  const parsed = new URL(req.url || '/', 'http://localhost');
+  const captured = parsed.searchParams.get('__path');
+  if (captured !== null) {
+    parsed.searchParams.delete('__path');
+    const qs = parsed.searchParams.toString();
+    const cleaned = captured.replace(/^\/+/, '');
+    req.url = `/api${cleaned ? `/${cleaned}` : ''}${qs ? `?${qs}` : ''}`;
+    return;
   }
+  if (!parsed.pathname.startsWith('/api')) {
+    const qs = parsed.searchParams.toString();
+    req.url = `/api${parsed.pathname.startsWith('/') ? '' : '/'}${parsed.pathname}${qs ? `?${qs}` : ''}`;
+  }
+}
+
+module.exports = async function handler(req, res) {
+  normalizeApiUrl(req);
   const server = await getServer();
   return server(req, res);
 };
